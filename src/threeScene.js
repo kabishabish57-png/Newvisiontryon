@@ -1,50 +1,111 @@
-import * as THREE from "https://esm.sh/three@0.180.0";
-import { GLTFLoader } from "https://esm.sh/three@0.180.0/examples/jsm/loaders/GLTFLoader?deps=three@0.180.0";
+import * as THREE from
+  "https://esm.sh/three@0.180.0";
 
-let renderer, scene, camera, glassesRoot, model, frameMeshes = [];
-let rafId = 0, active = false, latestResult = null, videoElement = null, host = null;
+import { GLTFLoader } from
+  "https://esm.sh/three@0.180.0/examples/jsm/loaders/GLTFLoader?deps=three@0.180.0";
+
+import { triangulateFace } from "./faceTopology.js";
+
+let renderer;
+let scene;
+let camera;
+let glassesRoot;
+let model;
+let faceMesh;
+let faceGeometry;
+let faceMaterial;
+
+let active = false;
+let rafId = 0;
+let latestResult = null;
+let videoElement = null;
+let host = null;
+let resizeObserver = null;
+
 let smoothPosition = new THREE.Vector3();
 let smoothQuaternion = new THREE.Quaternion();
 let smoothScale = 1;
 let firstPose = true;
-let resizeObserver = null;
 
+let faceTriangles = [];
+let modelWidth = 0.14;
+
+// Calibration settings
 const SETTINGS = {
-  // Model-specific fit values. Adjust after testing on the actual phone.
-  frameWidthMultiplier: 1.38,
-  verticalOffset: 0.00,
-  depthOffset: 0.00,
-  rotationX: 0.00,
-  rotationY: 0.00,
-  rotationZ: 0.00
+  frameWidth: 1.12,
+  verticalOffset: 0,
+  depthOffset: 34,
+
+  modelRotationX: 0,
+  modelRotationY: 0,
+  modelRotationZ: 0,
+
+  smoothing: 0.32
 };
 
 export async function createTryOn(hostElement, video) {
   disposeTryOn();
+
   host = hostElement;
   videoElement = video;
 
-  scene = new THREE.Scene();
-  camera = new THREE.OrthographicCamera(-host.clientWidth / 2, host.clientWidth / 2,
-    host.clientHeight / 2, -host.clientHeight / 2, 0.1, 3000);
-  camera.position.z = 1000;
+  const width = Math.max(1, host.clientWidth);
+  const height = Math.max(1, host.clientHeight);
 
-  renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(host.clientWidth, host.clientHeight);
+  scene = new THREE.Scene();
+
+  camera = new THREE.OrthographicCamera(
+    -width / 2,
+    width / 2,
+    height / 2,
+    -height / 2,
+    0.1,
+    3000
+  );
+
+  camera.position.z = 1000;
+  camera.lookAt(0, 0, 0);
+
+  renderer = new THREE.WebGLRenderer({
+    alpha: true,
+    antialias: true,
+    powerPreference: "high-performance"
+  });
+
+  renderer.setPixelRatio(
+    Math.min(window.devicePixelRatio || 1, 2)
+  );
+
+  renderer.setSize(width, height);
   renderer.setClearColor(0x000000, 0);
+
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
   renderer.domElement.id = "three-layer";
   host.appendChild(renderer.domElement);
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x777788, 2.0));
-  const key = new THREE.DirectionalLight(0xffffff, 1.8);
-  key.position.set(0.2, 0.8, 1);
-  scene.add(key);
+  scene.add(
+    new THREE.HemisphereLight(
+      0xffffff,
+      0x777788,
+      2
+    )
+  );
+
+  const light = new THREE.DirectionalLight(
+    0xffffff,
+    1.7
+  );
+
+  light.position.set(0.2, 0.8, 1);
+  scene.add(light);
 
   glassesRoot = new THREE.Group();
   glassesRoot.visible = false;
+
   scene.add(glassesRoot);
 
+  // Load actual GLB glasses
   const gltf = await new Promise((resolve, reject) => {
     new GLTFLoader().load(
       new URL("../glasses.glb", import.meta.url).href,
@@ -55,134 +116,331 @@ export async function createTryOn(hostElement, video) {
   });
 
   model = gltf.scene;
+  model.updateMatrixWorld(true);
 
-  // This uploaded GLB has its frame front around y=0.026 m, z=-0.010 m.
-  // Put the bridge/frame plane close to the tracking anchor instead of
-  // centering the complete long temple arms.
-  model.position.set(0, -0.026, 0.0106);
+  // Automatically calculate GLB size and center
+  const bounds = new THREE.Box3().setFromObject(model);
+
+  const size = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+
+  if (size.x > 0) {
+    modelWidth = size.x;
+  }
+
+  model.position.sub(center);
+
   glassesRoot.add(model);
 
-  frameMeshes = [];
-  model.traverse((object) => {
+  model.traverse(object => {
     if (!object.isMesh) return;
+
     object.frustumCulled = false;
-    const materials = Array.isArray(object.material) ? object.material : [object.material];
-    materials.forEach((material) => {
-      const clone = material.clone();
-      clone.side = THREE.DoubleSide;
-      clone.needsUpdate = true;
-      frameMeshes.push(clone);
+
+    const materials = Array.isArray(object.material)
+      ? object.material
+      : [object.material];
+
+    const cloned = materials.map(material => {
+      const copy = material.clone();
+
+      copy.side = THREE.DoubleSide;
+      copy.depthTest = true;
+      copy.depthWrite = true;
+
+      return copy;
     });
+
     object.material = Array.isArray(object.material)
-      ? materials.map((material) => {
-          const copy = material.clone();
-          copy.side = THREE.DoubleSide;
-          return copy;
-        })
-      : materials[0].clone();
+      ? cloned
+      : cloned[0];
   });
+
+  // Invisible face depth mesh
+  faceGeometry = new THREE.BufferGeometry();
+
+  faceGeometry.setAttribute(
+    "position",
+    new THREE.BufferAttribute(
+      new Float32Array(478 * 3),
+      3
+    )
+  );
+
+  faceMaterial = new THREE.MeshBasicMaterial({
+    colorWrite: false,
+    depthWrite: true,
+    depthTest: true,
+    side: THREE.DoubleSide
+  });
+
+  faceMesh = new THREE.Mesh(
+    faceGeometry,
+    faceMaterial
+  );
+
+  faceMesh.frustumCulled = false;
+  faceMesh.renderOrder = 0;
+
+  scene.add(faceMesh);
+
+  glassesRoot.renderOrder = 1;
 
   active = true;
   firstPose = true;
+
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(host);
+
   animate();
+
   return true;
 }
 
 function resize() {
   if (!renderer || !camera || !host) return;
-  const w = Math.max(1, host.clientWidth);
-  const h = Math.max(1, host.clientHeight);
-  camera.left = -w / 2;
-  camera.right = w / 2;
-  camera.top = h / 2;
-  camera.bottom = -h / 2;
+
+  const width = Math.max(1, host.clientWidth);
+  const height = Math.max(1, host.clientHeight);
+
+  camera.left = -width / 2;
+  camera.right = width / 2;
+  camera.top = height / 2;
+  camera.bottom = -height / 2;
+
   camera.updateProjectionMatrix();
-  renderer.setSize(w, h);
+
+  renderer.setSize(width, height);
 }
 
 export function updateFaceResult(result) {
   latestResult = result;
 }
 
+// Convert camera landmarks to the displayed video position.
+// Assumes the front-camera preview is mirrored.
+function getStagePoint(point, width, height) {
+  const videoWidth = videoElement.videoWidth || width;
+  const videoHeight = videoElement.videoHeight || height;
+
+  const cover = Math.max(
+    width / videoWidth,
+    height / videoHeight
+  );
+
+  const renderWidth = videoWidth * cover;
+  const renderHeight = videoHeight * cover;
+
+  const cropX = (renderWidth - width) / 2;
+  const cropY = (renderHeight - height) / 2;
+
+  return {
+    x: width - (point.x * renderWidth - cropX),
+    y: point.y * renderHeight - cropY
+  };
+}
+
+// Update invisible face surface for approximate occlusion
+function updateFaceDepth(points, width, height, eyeDistance) {
+  if (!faceTriangles.length) {
+    faceTriangles = triangulateFace(points);
+    faceGeometry.setIndex(faceTriangles);
+  }
+
+  const position =
+    faceGeometry.attributes.position;
+
+  const depthScale = eyeDistance * 1.8;
+
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i];
+
+    const screen = getStagePoint(
+      point,
+      width,
+      height
+    );
+
+    position.setXYZ(
+      i,
+      screen.x - width / 2,
+      height / 2 - screen.y,
+      SETTINGS.depthOffset - point.z * depthScale
+    );
+  }
+
+  position.needsUpdate = true;
+
+  faceGeometry.computeVertexNormals();
+  faceGeometry.computeBoundingSphere();
+}
+
+// Read 3D head rotation from MediaPipe matrix
+function getFaceRotation(result, pointA, pointB) {
+  const roll = Math.atan2(
+    pointB.y - pointA.y,
+    pointB.x - pointA.x
+  );
+
+  const fallback = new THREE.Quaternion()
+    .setFromEuler(
+      new THREE.Euler(0, 0, roll)
+    );
+
+  const data =
+    result.facialTransformationMatrixes?.[0]?.data;
+
+  if (!data || data.length !== 16) {
+    return fallback;
+  }
+
+  const matrix = new THREE.Matrix4().fromArray(data);
+
+  const position = new THREE.Vector3();
+  const quaternion = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+
+  matrix.decompose(
+    position,
+    quaternion,
+    scale
+  );
+
+  if (
+    ![
+      quaternion.x,
+      quaternion.y,
+      quaternion.z,
+      quaternion.w
+    ].every(Number.isFinite)
+  ) {
+    return fallback;
+  }
+
+  return quaternion;
+}
+
 function animate() {
   if (!active) return;
+
   rafId = requestAnimationFrame(animate);
 
-  if (latestResult?.faceLandmarks?.length && glassesRoot && videoElement) {
+  if (
+    latestResult?.faceLandmarks?.length &&
+    glassesRoot &&
+    videoElement
+  ) {
     const points = latestResult.faceLandmarks[0];
-    const eyeA = points[33];
-    const eyeB = points[263];
-    const w = host.clientWidth;
-    const h = host.clientHeight;
-    const vw = videoElement.videoWidth || w;
-    const vh = videoElement.videoHeight || h;
 
-    // Convert normalized camera points to the visible object-fit:cover viewport.
-    const cover = Math.max(w / vw, h / vh);
-    const rw = vw * cover;
-    const rh = vh * cover;
-    const cropX = (rw - w) / 2;
-    const cropY = (rh - h) / 2;
+    const width = host.clientWidth;
+    const height = host.clientHeight;
 
-    const ax = eyeA.x * rw - cropX;
-    const bx = eyeB.x * rw - cropX;
-    const ay = eyeA.y * rh - cropY;
-    const by = eyeB.y * rh - cropY;
+    // Eye landmarks
+    const leftEye = getStagePoint(
+      points[33],
+      width,
+      height
+    );
 
-    const midX = (ax + bx) / 2;
-    const midY = (ay + by) / 2;
-    const eyeDistance = Math.hypot(bx - ax, by - ay);
+    const rightEye = getStagePoint(
+      points[263],
+      width,
+      height
+    );
 
-    // The camera video and overlay canvas are both mirrored in CSS.
-    // Coordinates here remain in the unmirrored video coordinate system.
-    const target = new THREE.Vector3(
-      midX - w / 2,
-      h / 2 - midY + SETTINGS.verticalOffset,
+    const eyeDistance = Math.hypot(
+      rightEye.x - leftEye.x,
+      rightEye.y - leftEye.y
+    );
+
+    const middleX =
+      (leftEye.x + rightEye.x) / 2;
+
+    const middleY =
+      (leftEye.y + rightEye.y) / 2;
+
+    // Position
+    const targetPosition = new THREE.Vector3(
+      middleX - width / 2,
+      height / 2 - middleY +
+        SETTINGS.verticalOffset,
       SETTINGS.depthOffset
     );
 
-    const modelWidthMeters = 0.142144;
-    const targetScale = Math.max(0.01,
-      (eyeDistance * SETTINGS.frameWidthMultiplier) / modelWidthMeters);
-
-    // Use MediaPipe's 4x4 facial transformation for 3D head orientation.
-    const faceMatrices = latestResult.facialTransformationMatrixes;
-    let targetQuaternion = new THREE.Quaternion();
-
-    if (faceMatrices?.length && faceMatrices[0].data?.length === 16) {
-      const faceMatrix = new THREE.Matrix4().fromArray(faceMatrices[0].data);
-      const position = new THREE.Vector3();
-      const matrixScale = new THREE.Vector3();
-      faceMatrix.decompose(position, targetQuaternion, matrixScale);
-    } else {
-      const roll = Math.atan2(by - ay, bx - ax);
-      targetQuaternion.setFromEuler(new THREE.Euler(0, 0, roll));
-    }
-
-    const correction = new THREE.Quaternion().setFromEuler(
-      new THREE.Euler(SETTINGS.rotationX, SETTINGS.rotationY, SETTINGS.rotationZ)
+    // Scale from actual GLB width
+    const targetScale = Math.max(
+      0.001,
+      eyeDistance * SETTINGS.frameWidth / modelWidth
     );
+
+    // 3D rotation
+    const targetQuaternion = getFaceRotation(
+      latestResult,
+      points[33],
+      points[263]
+    );
+
+    const correction =
+      new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(
+          SETTINGS.modelRotationX,
+          SETTINGS.modelRotationY,
+          SETTINGS.modelRotationZ
+        )
+      );
+
     targetQuaternion.multiply(correction);
 
+    // Smooth movement
     if (firstPose) {
-      smoothPosition.copy(target);
+      smoothPosition.copy(targetPosition);
       smoothQuaternion.copy(targetQuaternion);
       smoothScale = targetScale;
+
       firstPose = false;
     } else {
-      smoothPosition.lerp(target, 0.35);
-      smoothQuaternion.slerp(targetQuaternion, 0.28);
-      smoothScale = THREE.MathUtils.lerp(smoothScale, targetScale, 0.25);
+      smoothPosition.lerp(
+        targetPosition,
+        SETTINGS.smoothing
+      );
+
+      smoothQuaternion.slerp(
+        targetQuaternion,
+        SETTINGS.smoothing
+      );
+
+      smoothScale = THREE.MathUtils.lerp(
+        smoothScale,
+        targetScale,
+        SETTINGS.smoothing
+      );
     }
 
     glassesRoot.position.copy(smoothPosition);
     glassesRoot.quaternion.copy(smoothQuaternion);
     glassesRoot.scale.setScalar(smoothScale);
+
     glassesRoot.visible = true;
-  } else if (glassesRoot) {
-    glassesRoot.visible = false;
+
+    // Face occlusion
+    updateFaceDepth(
+      points,
+      width,
+      height,
+      eyeDistance
+    );
+
+    faceMesh.visible = true;
+
+  } else {
+    if (glassesRoot) {
+      glassesRoot.visible = false;
+    }
+
+    if (faceMesh) {
+      faceMesh.visible = false;
+    }
+
     firstPose = true;
   }
 
@@ -195,15 +453,22 @@ export function setFrameColour(name) {
     silver: 0xb8c0c8,
     gold: 0xb58a32
   };
+
   const colour = palette[name] ?? palette.black;
+
   if (!model) return;
-  model.traverse((object) => {
+
+  model.traverse(object => {
     if (!object.isMesh) return;
-    const mats = Array.isArray(object.material) ? object.material : [object.material];
-    mats.forEach((mat) => {
-      if (mat.color) {
-        mat.color.setHex(colour);
-        mat.needsUpdate = true;
+
+    const materials = Array.isArray(object.material)
+      ? object.material
+      : [object.material];
+
+    materials.forEach(material => {
+      if (material.color) {
+        material.color.setHex(colour);
+        material.needsUpdate = true;
       }
     });
   });
@@ -212,26 +477,56 @@ export function setFrameColour(name) {
 export function disposeTryOn() {
   active = false;
   latestResult = null;
-  if (rafId) cancelAnimationFrame(rafId);
+
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+  }
+
   rafId = 0;
-  if (resizeObserver) resizeObserver.disconnect();
+
+  if (resizeObserver) {
+    resizeObserver.disconnect();
+  }
+
   resizeObserver = null;
 
   if (model) {
-    model.traverse((object) => {
-      if (object.isMesh) {
-        object.geometry?.dispose();
-        const mats = Array.isArray(object.material) ? object.material : [object.material];
-        mats.forEach((mat) => mat?.dispose());
-      }
+    model.traverse(object => {
+      if (!object.isMesh) return;
+
+      object.geometry?.dispose();
+
+      const materials = Array.isArray(object.material)
+        ? object.material
+        : [object.material];
+
+      materials.forEach(material => {
+        material?.dispose();
+      });
     });
   }
+
+  faceGeometry?.dispose();
+  faceMaterial?.dispose();
+
   if (renderer) {
     renderer.dispose();
     renderer.domElement.remove();
   }
-  renderer = scene = camera = glassesRoot = model = null;
-  frameMeshes = [];
-  videoElement = host = null;
+
+  renderer = null;
+  scene = null;
+  camera = null;
+  glassesRoot = null;
+  model = null;
+  faceMesh = null;
+  faceGeometry = null;
+  faceMaterial = null;
+
+  faceTriangles = [];
+
+  videoElement = null;
+  host = null;
+
   firstPose = true;
 }
